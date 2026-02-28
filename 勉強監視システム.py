@@ -38,11 +38,27 @@ import subprocess
 import sys
 import argparse
 from ultralytics import YOLO
+from PIL import Image, ImageDraw, ImageFont
 
 # === パス ===
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 AUDIO_PATH = os.path.join(SCRIPT_DIR, "勉強してください_audio.mp3")
-WINDOW_NAME = "KOUNO GENTO SYSTEM"
+VIDEO_PATH = os.path.join(SCRIPT_DIR, "勉強してください_clip.mp4")
+WINDOW_NAME = "河野玄斗システム【鬼畜モード】"
+VIDEO_WINDOW = "河野玄斗【勉強してください】"
+
+# === 日本語フォント ===
+_FONT_PATH = "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"
+_font_cache = {}
+
+
+def _get_font(size):
+    if size not in _font_cache:
+        try:
+            _font_cache[size] = ImageFont.truetype(_FONT_PATH, size)
+        except Exception:
+            _font_cache[size] = ImageFont.load_default()
+    return _font_cache[size]
 
 
 def set_max_system_volume():
@@ -56,8 +72,18 @@ def set_max_system_volume():
 
 
 def draw_text_jp(frame, text, pos, scale=0.6, color=(255, 255, 255), thickness=1):
-    """OpenCVで日本語は描画できないので英語テキストを使う"""
-    cv2.putText(frame, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
+    """PILを使って日本語テキストをフレームに描画"""
+    font_size = int(scale * 30)
+    font = _get_font(font_size)
+    # OpenCV BGR → PIL RGB
+    img_pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(img_pil)
+    # colorはBGRなのでRGBに変換
+    rgb_color = (color[2], color[1], color[0])
+    draw.text(pos, text, font=font, fill=rgb_color)
+    # PIL RGB → OpenCV BGR
+    result = cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
+    frame[:] = result
 
 
 def _lm_dist(a, b):
@@ -65,15 +91,33 @@ def _lm_dist(a, b):
     return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2)
 
 
-def detect_pen_grip(hand_landmarks):
-    """手のポーズからペン握りを判定（グーと区別）。
+def _finger_extended(lm, mcp_idx, pip_idx, tip_idx, wrist, hand_size):
+    """指が伸びているか判定（TIP→MCP距離 / hand_size）"""
+    return _lm_dist(lm[tip_idx], lm[mcp_idx]) / hand_size
+
+
+def detect_pen_grip(hand_landmarks, pen_visible=True):
+    """手のポーズからペン握りを判定。
 
     ペングリップの特徴:
     - 人差し指が完全には握り込まない（ペンが邪魔するので）
     - 親指が外に伸びてペンを押さえる
-    - 手が動いている（書いている）
 
-    Returns: confidence (0.0 - 1.0)
+    マイナス判定（がっつり減点）:
+    - 全指が開いている（パー）→ 確実にペン持ってない
+    - 全指が握り込まれている（グー）→ ペン持ってない
+    - 中指・薬指・小指が全部伸びている → ペン握りではない
+    - 親指と人差し指が大きく離れている → 挟んでいない
+    - 指差し（人差し指だけピン）→ 勉強してない
+    - ピース → 勉強してない
+    - サムズアップ → 勉強してない
+    - YOLOでペンが全く映ってない → そもそもペンがない
+
+    Args:
+        hand_landmarks: MediaPipeの手ランドマーク
+        pen_visible: YOLOでペンらしき物体がフレーム内に映っているか
+
+    Returns: confidence (0.0 - 1.0、マイナスは0にクランプ)
     """
     lm = hand_landmarks.landmark
 
@@ -88,31 +132,38 @@ def detect_pen_grip(hand_landmarks):
     index_mcp = lm[5]
     index_pip = lm[6]
 
+    # 各指の伸び具合を計算
+    index_ext = _finger_extended(lm, 5, 6, 8, wrist, hand_size)     # 人差し指
+    middle_ext = _finger_extended(lm, 9, 10, 12, wrist, hand_size)  # 中指
+    ring_ext = _finger_extended(lm, 13, 14, 16, wrist, hand_size)   # 薬指
+    pinky_ext = _finger_extended(lm, 17, 18, 20, wrist, hand_size)  # 小指
+    thumb_ext = _lm_dist(thumb_tip, wrist) / hand_size              # 親指
+
     # 親指-人差し指のピンチ距離
     thumb_index_d = _lm_dist(thumb_tip, index_tip) / hand_size
 
-    # 人差し指の伸び (TIP→MCP距離) — グーだと小さい、ペン握りだと大きい
-    index_extension = _lm_dist(index_tip, index_mcp) / hand_size
-
-    # 親指の伸び (TIP→手首距離) — グーだと小さい
-    thumb_extension = _lm_dist(thumb_tip, wrist) / hand_size
+    # 指の曲げ判定用しきい値
+    OPEN = 0.55   # これ以上 → 伸びてる
+    CLOSED = 0.3  # これ以下 → 握ってる
 
     confidence = 0.0
+
+    # === プラス条件 ===
 
     # 親指と人差し指が適度に近い（ペンを挟んでる感じ）
     if 0.05 < thumb_index_d < 0.8:
         confidence += 0.25
 
     # 人差し指がグーほど握り込んでいない
-    if index_extension > 0.45:
+    if index_ext > 0.45:
         confidence += 0.35
-    elif index_extension > 0.35:
+    elif index_ext > 0.35:
         confidence += 0.15
 
     # 親指が外に伸びている
-    if thumb_extension > 0.65:
+    if thumb_ext > 0.65:
         confidence += 0.25
-    elif thumb_extension > 0.5:
+    elif thumb_ext > 0.5:
         confidence += 0.10
 
     # 人差し指が少し曲がっている（完全パーではない）
@@ -120,7 +171,53 @@ def detect_pen_grip(hand_landmarks):
     if index_bent:
         confidence += 0.15
 
-    return confidence
+    # === マイナス条件（がっつり減点） ===
+
+    # パー: 全指が開いている → 確実にペン持ってない → 即死
+    all_extended = (index_ext > OPEN and middle_ext > OPEN
+                    and ring_ext > OPEN and pinky_ext > OPEN)
+    if all_extended:
+        confidence -= 0.8
+
+    # グー: 全指が握り込み → ペンじゃなく拳
+    all_curled = (index_ext < CLOSED and middle_ext < CLOSED
+                  and ring_ext < CLOSED and pinky_ext < CLOSED)
+    if all_curled:
+        confidence -= 0.7
+
+    # 指差し: 人差し指だけピンと伸びて他は閉じ → 勉強してない
+    pointing = (index_ext > OPEN and middle_ext < CLOSED
+                and ring_ext < CLOSED and pinky_ext < CLOSED)
+    if pointing:
+        confidence -= 0.7
+
+    # ピース: 人差し指と中指だけ伸びて他は閉じ → 勉強してない
+    peace = (index_ext > OPEN and middle_ext > OPEN
+             and ring_ext < CLOSED and pinky_ext < CLOSED)
+    if peace:
+        confidence -= 0.7
+
+    # サムズアップ: 親指だけ伸びて他は全部閉じ → 勉強してない
+    thumbs_up = (thumb_ext > 0.7 and index_ext < CLOSED
+                 and middle_ext < CLOSED and ring_ext < CLOSED
+                 and pinky_ext < CLOSED)
+    if thumbs_up:
+        confidence -= 0.7
+
+    # 中指・薬指・小指が全部伸びている → ペン握りでは普通ありえない
+    three_finger_open = (middle_ext > 0.5 and ring_ext > 0.5 and pinky_ext > 0.5)
+    if three_finger_open:
+        confidence -= 0.4
+
+    # 親指と人差し指が離れすぎ → 何も挟んでいない
+    if thumb_index_d > 1.0:
+        confidence -= 0.4
+
+    # YOLOでペンが画面内に1本も映ってない → そもそもペンがないのにグリップ判定はおかしい
+    if not pen_visible:
+        confidence -= 0.3
+
+    return max(0.0, min(1.0, confidence))
 
 
 def detect_pen_yolo(yolo_results, hand_landmarks_list, frame_w, frame_h):
@@ -237,6 +334,8 @@ def main():
     last_pen_held_time = 0      # 最後にペンを検出した時刻
     last_hand_seen_time = 0
     last_frame_time = time.time()
+    video_cap = None              # 河野玄斗動画のキャプチャ
+    video_fps = 30                # 動画のFPS
 
     # === 初期化 ===
     print("=" * 50)
@@ -281,9 +380,9 @@ def main():
     # 初期画面
     blank = np.zeros((500, 800, 3), dtype=np.uint8)
     blank[:] = (30, 26, 26)
-    draw_text_jp(blank, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (150, 200), 1.0, (89, 69, 233), 2)
-    draw_text_jp(blank, "Press 'S' to start monitoring", (220, 280), 0.7, (150, 150, 150), 1)
-    draw_text_jp(blank, "Press 'Q' to quit", (280, 330), 0.7, (150, 150, 150), 1)
+    draw_text_jp(blank, "河野玄斗システム【鬼畜モード】", (150, 170), 1.2, (89, 69, 233), 2)
+    draw_text_jp(blank, "Sキーで監視開始", (280, 260), 0.8, (150, 150, 150), 1)
+    draw_text_jp(blank, "Qキーで終了", (300, 310), 0.8, (150, 150, 150), 1)
     cv2.imshow(WINDOW_NAME, blank)
 
     try:
@@ -309,6 +408,10 @@ def main():
                         if is_scolding:
                             sound.stop()
                             is_scolding = False
+                            if video_cap:
+                                video_cap.release()
+                                video_cap = None
+                            cv2.destroyWindow(VIDEO_WINDOW)
                         cap.release()
                         if src["type"] == "ip":
                             cap = cv2.VideoCapture(src["url"])
@@ -361,6 +464,10 @@ def main():
                     if is_scolding:
                         sound.stop()
                         is_scolding = False
+                    if video_cap:
+                        video_cap.release()
+                        video_cap = None
+                    cv2.destroyWindow(VIDEO_WINDOW)
                     if cap:
                         cap.release()
                         cap = None
@@ -372,8 +479,8 @@ def main():
 
                     blank = np.zeros((500, 800, 3), dtype=np.uint8)
                     blank[:] = (30, 26, 26)
-                    draw_text_jp(blank, "MONITORING STOPPED", (230, 230), 1.0, (100, 100, 100), 2)
-                    draw_text_jp(blank, "Press 'S' to restart", (260, 290), 0.7, (150, 150, 150), 1)
+                    draw_text_jp(blank, "監視停止中", (280, 220), 1.2, (100, 100, 100), 2)
+                    draw_text_jp(blank, "Sキーで再開", (300, 280), 0.8, (150, 150, 150), 1)
                     cv2.imshow(WINDOW_NAME, blank)
                     continue
 
@@ -433,7 +540,7 @@ def main():
             if hand_detected_now:
                 for hand_lm in results.multi_hand_landmarks:
                     mp_drawing.draw_landmarks(frame, hand_lm, mp_hands.HAND_CONNECTIONS)
-                    gc = detect_pen_grip(hand_lm)
+                    gc = detect_pen_grip(hand_lm, pen_visible=pen_detected)
                     best_grip_conf = max(best_grip_conf, gc)
                     if gc >= grip_threshold:
                         grip_ok = True
@@ -451,7 +558,7 @@ def main():
             for (x1, y1, x2, y2, conf, cls_id) in pen_boxes:
                 color = (0, 255, 0) if pen_near_hand else (0, 255, 255)
                 cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
-                label = f"PEN {conf:.0%}"
+                label = f"ペン {conf:.0%}"
                 draw_text_jp(frame, label, (int(x1), int(y1) - 8), 0.5, color, 2)
 
             # ==========================================
@@ -465,16 +572,16 @@ def main():
                     last_hand_seen_time = now
                     print(f"[検知] ペン検出（{detect_method}）！監視開始！")
                 elif hand_detected_now:
-                    draw_text_jp(frame, f"Hold your pen! (grip: {best_grip_conf:.0%})",
-                                 (w // 2 - 220, h // 2), 0.9, (182, 168, 83), 2)
+                    draw_text_jp(frame, f"ペンを持ってください！ (グリップ: {best_grip_conf:.0%})",
+                                 (w // 2 - 280, h // 2), 0.9, (182, 168, 83), 2)
                 else:
-                    draw_text_jp(frame, "Show your hand with a pen...",
-                                 (w // 2 - 240, h // 2), 0.9, (182, 168, 83), 2)
+                    draw_text_jp(frame, "手とペンをカメラに映してください...",
+                                 (w // 2 - 280, h // 2), 0.9, (182, 168, 83), 2)
 
                 # ヘッダー
                 cv2.rectangle(frame, (0, 0), (w, 50), (0, 0, 0), -1)
-                draw_text_jp(frame, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (10, 22), 0.55, (255, 255, 255))
-                draw_text_jp(frame, "Waiting for pen in hand...", (10, 44), 0.5, (182, 168, 83), 1)
+                draw_text_jp(frame, "河野玄斗システム【鬼畜モード】", (10, 12), 0.6, (255, 255, 255))
+                draw_text_jp(frame, "ペン待機中...", (10, 34), 0.5, (182, 168, 83), 1)
 
                 cv2.imshow(WINDOW_NAME, frame)
                 continue
@@ -492,6 +599,10 @@ def main():
                 if is_scolding:
                     sound.stop()
                     is_scolding = False
+                    if video_cap:
+                        video_cap.release()
+                        video_cap = None
+                    cv2.destroyWindow(VIDEO_WINDOW)
                     dur = now - scold_start_time
                     print(f"[復帰] ペン持った！（{detect_method}）勉強再開！（{dur:.1f}秒間叱られました）")
             else:
@@ -508,6 +619,9 @@ def main():
                         set_max_system_volume()
                     sound.set_volume(volume)
                     sound.play(loops=-1)
+                    # 河野玄斗動画も再生開始
+                    video_cap = cv2.VideoCapture(VIDEO_PATH)
+                    video_fps = video_cap.get(cv2.CAP_PROP_FPS) or 30
                     print(f"[発動 #{scold_count}] 何やってるんですか？勉強してください！！！")
 
             # === 統計 ===
@@ -523,24 +637,35 @@ def main():
                 overlay = frame.copy()
                 cv2.rectangle(overlay, (0, 0), (w, h), (0, 0, 255), -1)
                 cv2.addWeighted(overlay, flash / 255.0, frame, 1 - flash / 255.0, 0, frame)
-                draw_text_jp(frame, "BENKYOU SHITE KUDASAI !!!",
-                             (w // 2 - 250, h // 2 - 20), 1.0, (255, 255, 255), 3)
-                draw_text_jp(frame, f"{scold_dur:.0f}s... GRAB YOUR PEN NOW!",
-                             (w // 2 - 200, h // 2 + 25), 0.7, (255, 255, 255), 2)
-                status_text = f"SCOLDING ({scold_dur:.0f}s) - GRAB YOUR PEN!"
+                draw_text_jp(frame, "何やってるんですか！勉強してください！！",
+                             (w // 2 - 350, h // 2 - 30), 1.2, (255, 255, 255), 3)
+                draw_text_jp(frame, f"{scold_dur:.0f}秒経過... 今すぐペンを持て！",
+                             (w // 2 - 220, h // 2 + 20), 0.7, (255, 255, 255), 2)
+                status_text = f"叱責中 ({scold_dur:.0f}秒) - ペンを持て！"
                 status_color = (0, 0, 255)
+
+                # === 河野玄斗動画を別ウィンドウで再生 ===
+                if video_cap:
+                    vret, vframe = video_cap.read()
+                    if not vret:
+                        # ループ: 最初に巻き戻す
+                        video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        vret, vframe = video_cap.read()
+                    if vret:
+                        cv2.imshow(VIDEO_WINDOW, vframe)
+
             elif pen_held:
-                status_text = f"PEN OK [{detect_method}] - Studying... GOOD"
+                status_text = f"ペン検出 [{detect_method}] - 勉強中... OK"
                 status_color = (0, 200, 0)
             elif not hand_detected_now:
                 time_gone = now - last_hand_seen_time
                 remaining = max(0, hand_gone_grace - time_gone)
-                draw_text_jp(frame, "!? WHERE ARE YOUR HANDS !?",
-                             (w // 2 - 220, h // 2), 0.9, (0, 0, 255), 2)
+                draw_text_jp(frame, "！？手はどこですか！？",
+                             (w // 2 - 200, h // 2), 0.9, (0, 0, 255), 2)
                 progress = min(time_gone / hand_gone_grace, 1.0)
                 bar_w = int(w * progress)
                 cv2.rectangle(frame, (0, h - 10), (bar_w, h), (0, 0, 255), -1)
-                status_text = f"Hands gone... grace {remaining:.1f}s"
+                status_text = f"手が消えた... 猶予 {remaining:.1f}秒"
                 status_color = (107, 107, 255)
             else:
                 # ペンが手にない
@@ -549,37 +674,37 @@ def main():
                 bar_w = int(w * progress)
                 cv2.rectangle(frame, (0, h - 10), (bar_w, h), (0, 140, 255), -1)
                 if hand_detected_now:
-                    draw_text_jp(frame, f"NO PEN! (grip: {best_grip_conf:.0%})",
-                                 (w // 2 - 170, h // 2), 0.9, (0, 140, 255), 2)
+                    draw_text_jp(frame, f"ペンがない！ (グリップ: {best_grip_conf:.0%})",
+                                 (w // 2 - 220, h // 2), 0.9, (0, 140, 255), 2)
                 else:
-                    draw_text_jp(frame, "WHERE IS YOUR PEN!?",
-                                 (w // 2 - 170, h // 2), 0.9, (0, 140, 255), 2)
-                status_text = f"No pen... {remaining:.1f}s until SCOLD"
+                    draw_text_jp(frame, "ペンはどこですか！？",
+                                 (w // 2 - 180, h // 2), 0.9, (0, 140, 255), 2)
+                status_text = f"ペンなし... {remaining:.1f}秒で発動"
                 status_color = (67, 159, 255)
 
             # ヘッダー
             cv2.rectangle(frame, (0, 0), (w, 70), (0, 0, 0), -1)
             header_color = (0, 0, 255) if is_scolding else (255, 255, 255)
-            draw_text_jp(frame, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (10, 20), 0.55, header_color)
+            draw_text_jp(frame, "河野玄斗システム【鬼畜モード】", (10, 20), 0.55, header_color)
             draw_text_jp(frame, status_text, (10, 45), 0.5, status_color, 2)
 
             # 統計
             elapsed = now - session_start_time if session_start_time > 0 else 0
             mins, secs = divmod(int(elapsed), 60)
             stats = (
-                f"Scolded: {scold_count}x | "
-                f"Scold time: {total_scold_seconds:.0f}s | "
-                f"Study time: {total_study_seconds:.0f}s | "
-                f"Session: {mins}:{secs:02d}"
+                f"叱責: {scold_count}回 | "
+                f"叱責時間: {total_scold_seconds:.0f}秒 | "
+                f"勉強時間: {total_study_seconds:.0f}秒 | "
+                f"経過: {mins}:{secs:02d}"
             )
             draw_text_jp(frame, stats, (10, 65), 0.4, (150, 150, 150))
 
             # 設定表示（右下）
             settings = (
-                f"Delay:{idle_seconds:.1f}s(1/2) "
-                f"Grip:{grip_threshold:.1f}(3/4) "
-                f"Grace:{hand_gone_grace:.1f}s(5/6) "
-                f"YOLO+GRIP"
+                f"猶予:{idle_seconds:.1f}秒(1/2) "
+                f"グリップ:{grip_threshold:.1f}(3/4) "
+                f"消え猶予:{hand_gone_grace:.1f}秒(5/6) "
+                f"YOLO+グリップ"
             )
             draw_text_jp(frame, settings, (w - 480, h - 15), 0.35, (100, 100, 100))
 
@@ -587,6 +712,8 @@ def main():
 
     finally:
         sound.stop()
+        if video_cap:
+            video_cap.release()
         if cap:
             cap.release()
         cv2.destroyAllWindows()
