@@ -1,9 +1,30 @@
 """
-河野玄斗システム 【鬼畜モード】 - 勉強監視AI（GUI版）
+河野玄斗システム 【鬼畜モード】 - 勉強監視AI（macOS対応版）
 
-ペンを置いた瞬間から爆音で「何やってるんですか？勉強してください！」が
-無限ループで鳴り続ける。ペンを持って勉強を再開するまで絶対に止まらない。
+ペンを持っていないと即座に「何やってるんですか？勉強してください！」が
+無限ループで鳴り続ける。ペンを握って勉強を再開するまで絶対に止まらない。
 容赦なし。クールダウンなし。逃げ場なし。
+
+判定: YOLOv8物体検出 + MediaPipe Hands のハイブリッド。
+  ペンが映っている + 手の近くにある → OK（勉強中）
+  ペンが映っていない / 手にペンがない → 河野玄斗発動
+
+操作:
+  q: 終了
+  s: 監視 開始/停止
+  c: カメラ切り替え（Mac内蔵 / iPhone / IPカメラ）
+  r: 統計リセット
+  1/2: 発動猶予 -/+
+  3/4: (未使用)
+  5/6: 手消え猶予 -/+
+
+スマホカメラ接続方法:
+  方法1: Continuity Camera（iPhone + macOS Ventura以降）
+    → iPhoneを近くに置くだけで自動認識。cキーで切り替え。
+  方法2: IPカメラアプリ
+    → スマホに「IPCamera」等をインストール → 同じWiFiに接続
+    → 起動時に --ip オプションでURL指定
+    → 例: python3 勉強監視システム.py --ip http://192.168.1.10:8080/video
 """
 
 import cv2
@@ -15,22 +36,13 @@ import numpy as np
 import os
 import subprocess
 import sys
-import tkinter as tk
-from tkinter import ttk
-from PIL import Image, ImageTk
+import argparse
+from ultralytics import YOLO
 
 # === パス ===
-if getattr(sys, "frozen", False):
-    # PyInstallerでパッケージされた場合
-    SCRIPT_DIR = os.path.dirname(sys.executable)
-    # .app の場合は Contents/MacOS/ にいるので Resources を探す
-    resources_dir = os.path.join(os.path.dirname(SCRIPT_DIR), "Resources")
-    if os.path.isdir(resources_dir):
-        SCRIPT_DIR = resources_dir
-else:
-    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 AUDIO_PATH = os.path.join(SCRIPT_DIR, "勉強してください_audio.mp3")
+WINDOW_NAME = "KOUNO GENTO SYSTEM"
 
 
 def set_max_system_volume():
@@ -43,469 +55,547 @@ def set_max_system_volume():
         pass
 
 
-class KounoGentoSystem:
-    # 監視フェーズ
-    PHASE_IDLE = "idle"            # 監視してない
-    PHASE_WAITING = "waiting"      # カメラON、手を待っている（まだ叱らない）
-    PHASE_MONITORING = "monitoring" # 手が検出されて監視中
+def draw_text_jp(frame, text, pos, scale=0.6, color=(255, 255, 255), thickness=1):
+    """OpenCVで日本語は描画できないので英語テキストを使う"""
+    cv2.putText(frame, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness, cv2.LINE_AA)
 
-    def __init__(self):
-        self.root = tk.Tk()
-        self.root.title("河野玄斗システム【鬼畜モード】")
-        self.root.configure(bg="#1a1a2e")
-        self.root.resizable(False, False)
 
-        # --- 設定値 ---
-        self.idle_seconds = tk.DoubleVar(value=0.5)
-        self.sensitivity = tk.DoubleVar(value=0.008)
-        self.volume = tk.DoubleVar(value=1.0)
-        self.force_max_vol = tk.BooleanVar(value=True)
-        self.hand_gone_grace = tk.DoubleVar(value=3.0)  # 手がフレーム外に出た時の猶予
+def _lm_dist(a, b):
+    """2つのランドマーク間の距離"""
+    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2)
 
-        # --- 状態 ---
-        self.running = False
-        self.phase = self.PHASE_IDLE
-        self.is_studying = True
-        self.is_scolding = False
-        self.scold_count = 0
-        self.scold_start_time = 0
-        self.total_scold_seconds = 0
-        self.total_study_seconds = 0
-        self.session_start_time = 0
-        self.prev_landmarks = None
-        self.last_movement_time = 0
-        self.last_hand_seen_time = 0  # 最後に手が見えた時刻
-        self.cap = None
 
-        # pygame
-        pygame.mixer.init()
-        self.sound = pygame.mixer.Sound(AUDIO_PATH)
+def detect_pen_grip(hand_landmarks):
+    """手のポーズからペン握りを判定（グーと区別）。
 
-        # MediaPipe
-        self.mp_hands = mp_mediapipe.solutions.hands
-        self.mp_drawing = mp_mediapipe.solutions.drawing_utils
-        self.hands = None
+    ペングリップの特徴:
+    - 人差し指が完全には握り込まない（ペンが邪魔するので）
+    - 親指が外に伸びてペンを押さえる
+    - 手が動いている（書いている）
 
-        self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+    Returns: confidence (0.0 - 1.0)
+    """
+    lm = hand_landmarks.landmark
 
-    def _build_ui(self):
-        main = tk.Frame(self.root, bg="#1a1a2e")
-        main.pack(padx=10, pady=10)
+    wrist = lm[0]
+    middle_mcp = lm[9]
+    hand_size = _lm_dist(wrist, middle_mcp)
+    if hand_size < 0.01:
+        return 0.0
 
-        # === タイトル ===
-        title_frame = tk.Frame(main, bg="#1a1a2e")
-        title_frame.pack(fill="x", pady=(0, 8))
-        tk.Label(
-            title_frame, text="河野玄斗システム",
-            font=("Helvetica", 24, "bold"), fg="#e94560", bg="#1a1a2e",
-        ).pack(side="left")
-        tk.Label(
-            title_frame, text="【鬼畜モード】",
-            font=("Helvetica", 14, "bold"), fg="#ff6b6b", bg="#1a1a2e",
-        ).pack(side="left", padx=(8, 0), pady=(8, 0))
+    thumb_tip = lm[4]
+    index_tip = lm[8]
+    index_mcp = lm[5]
+    index_pip = lm[6]
 
-        # === カメラプレビュー ===
-        cam_frame = tk.Frame(main, bg="#0f3460", bd=2, relief="ridge")
-        cam_frame.pack(fill="x", pady=(0, 8))
-        self.canvas = tk.Canvas(
-            cam_frame, width=640, height=400, bg="#16213e", highlightthickness=0,
-        )
-        self.canvas.pack()
-        self.canvas.create_text(
-            320, 200, text="カメラ待機中...\n「監視開始」を押してください",
-            fill="#555", font=("Helvetica", 16), justify="center",
-        )
+    # 親指-人差し指のピンチ距離
+    thumb_index_d = _lm_dist(thumb_tip, index_tip) / hand_size
 
-        # === ステータスバー ===
-        self.status_frame = tk.Frame(main, bg="#16213e", bd=1, relief="sunken")
-        self.status_frame.pack(fill="x", pady=(0, 8))
-        self.status_label = tk.Label(
-            self.status_frame, text="待機中",
-            font=("Helvetica", 16, "bold"), fg="#888", bg="#16213e", pady=8,
-        )
-        self.status_label.pack(fill="x")
+    # 人差し指の伸び (TIP→MCP距離) — グーだと小さい、ペン握りだと大きい
+    index_extension = _lm_dist(index_tip, index_mcp) / hand_size
 
-        style = ttk.Style()
-        style.theme_use("default")
-        style.configure(
-            "danger.Horizontal.TProgressbar",
-            troughcolor="#16213e", background="#e94560", thickness=8,
-        )
-        self.progress = ttk.Progressbar(
-            self.status_frame, style="danger.Horizontal.TProgressbar",
-            maximum=100, value=0,
-        )
-        self.progress.pack(fill="x", padx=4, pady=(0, 4))
+    # 親指の伸び (TIP→手首距離) — グーだと小さい
+    thumb_extension = _lm_dist(thumb_tip, wrist) / hand_size
 
-        # === 統計パネル ===
-        stats_frame = tk.Frame(main, bg="#16213e", bd=1, relief="sunken")
-        stats_frame.pack(fill="x", pady=(0, 8))
-        stats_inner = tk.Frame(stats_frame, bg="#16213e")
-        stats_inner.pack(fill="x", padx=12, pady=8)
+    confidence = 0.0
 
-        self.stat_labels = {}
-        for key, label, default, color in [
-            ("scold_count", "叱られた回数", "0 回", "#e94560"),
-            ("scold_time", "叱られた合計時間", "0 秒", "#ff6b6b"),
-            ("study_time", "勉強した時間", "0 秒", "#0cca4a"),
-            ("session_time", "セッション時間", "0:00", "#53a8b6"),
-        ]:
-            col = tk.Frame(stats_inner, bg="#16213e")
-            col.pack(side="left", expand=True, fill="x")
-            tk.Label(col, text=label, font=("Helvetica", 9), fg="#888", bg="#16213e").pack()
-            self.stat_labels[key] = tk.Label(
-                col, text=default, font=("Helvetica", 16, "bold"), fg=color, bg="#16213e",
-            )
-            self.stat_labels[key].pack()
+    # 親指と人差し指が適度に近い（ペンを挟んでる感じ）
+    if 0.05 < thumb_index_d < 0.8:
+        confidence += 0.25
 
-        # === 設定パネル ===
-        settings_frame = tk.LabelFrame(
-            main, text=" 設定 ", font=("Helvetica", 11, "bold"),
-            fg="#aaa", bg="#16213e", bd=1,
-        )
-        settings_frame.pack(fill="x", pady=(0, 8))
-        settings_inner = tk.Frame(settings_frame, bg="#16213e")
-        settings_inner.pack(fill="x", padx=12, pady=8)
+    # 人差し指がグーほど握り込んでいない
+    if index_extension > 0.45:
+        confidence += 0.35
+    elif index_extension > 0.35:
+        confidence += 0.15
 
-        # 発動猶予
-        self._add_slider(
-            settings_inner, "発動までの猶予:", self.idle_seconds,
-            0.3, 5.0, 0.1, "0.5秒", lambda v: f"{float(v):.1f}秒",
-        )
-        # 感度
-        self._add_slider(
-            settings_inner, "感度（低=厳しい）:", self.sensitivity,
-            0.002, 0.03, 0.001, "0.008", lambda v: f"{float(v):.3f}",
-        )
-        # 手がフレーム外の猶予
-        self._add_slider(
-            settings_inner, "手が消えた時の猶予:", self.hand_gone_grace,
-            1.0, 10.0, 0.5, "3.0秒", lambda v: f"{float(v):.1f}秒",
-        )
-        # 音量
-        self._add_slider(
-            settings_inner, "音量:", self.volume,
-            0.1, 1.0, 0.05, "100%", lambda v: f"{int(float(v)*100)}%",
-        )
+    # 親指が外に伸びている
+    if thumb_extension > 0.65:
+        confidence += 0.25
+    elif thumb_extension > 0.5:
+        confidence += 0.10
 
-        # 爆音チェック
-        row = tk.Frame(settings_inner, bg="#16213e")
-        row.pack(fill="x", pady=2)
-        tk.Checkbutton(
-            row, text="システム音量を強制的に最大にする（爆音モード）",
-            variable=self.force_max_vol, fg="#ccc", bg="#16213e",
-            selectcolor="#0f3460", activebackground="#16213e",
-            activeforeground="#ccc", font=("Helvetica", 11),
-        ).pack(side="left")
+    # 人差し指が少し曲がっている（完全パーではない）
+    index_bent = index_tip.y > index_pip.y
+    if index_bent:
+        confidence += 0.15
 
-        # === ボタン ===
-        btn_frame = tk.Frame(main, bg="#1a1a2e")
-        btn_frame.pack(fill="x")
-        self.start_btn = tk.Button(
-            btn_frame, text="監視開始",
-            font=("Helvetica", 14, "bold"),
-            fg="white", bg="#e94560", activebackground="#c23152",
-            bd=0, padx=20, pady=10, command=self._toggle_monitoring,
-        )
-        self.start_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
-        self.reset_btn = tk.Button(
-            btn_frame, text="リセット",
-            font=("Helvetica", 14, "bold"),
-            fg="white", bg="#0f3460", activebackground="#0a2647",
-            bd=0, padx=20, pady=10, command=self._reset_stats,
-        )
-        self.reset_btn.pack(side="right", expand=True, fill="x", padx=(4, 0))
+    return confidence
 
-        tk.Label(
-            main, text="何やってるんですか？勉強してください！",
-            font=("Helvetica", 10), fg="#555", bg="#1a1a2e",
-        ).pack(pady=(8, 0))
 
-    def _add_slider(self, parent, label_text, variable, from_, to, resolution, default_text, fmt_func):
-        row = tk.Frame(parent, bg="#16213e")
-        row.pack(fill="x", pady=2)
-        tk.Label(row, text=label_text, fg="#ccc", bg="#16213e", font=("Helvetica", 11)).pack(side="left")
-        display = tk.Label(
-            row, text=default_text, fg="#e94560", bg="#16213e",
-            font=("Helvetica", 11, "bold"), width=6,
-        )
-        display.pack(side="right")
-        scale = tk.Scale(
-            row, from_=from_, to=to, resolution=resolution, orient="horizontal",
-            variable=variable, bg="#16213e", fg="#ccc",
-            highlightthickness=0, troughcolor="#0f3460", activebackground="#e94560",
-            showvalue=False, command=lambda v, d=display, f=fmt_func: d.config(text=f(v)),
-        )
-        scale.pack(side="right", fill="x", expand=True, padx=(8, 8))
+def detect_pen_yolo(yolo_results, hand_landmarks_list, frame_w, frame_h):
+    """YOLOv8でペン（細長い物体）を検出し、手の近くにあるか判定。
 
-    def _toggle_monitoring(self):
-        if self.running:
-            self._stop_monitoring()
-        else:
-            self._start_monitoring()
+    COCO学習済みモデルに "pen" クラスはないが、
+    toothbrush(79), knife(43) がペンに似た形状で検出されやすい。
 
-    def _start_monitoring(self):
-        self.cap = cv2.VideoCapture(0)
-        if not self.cap.isOpened():
-            self.status_label.config(text="カメラが開けません！", fg="#e94560")
-            return
+    Returns: (pen_near_hand: bool, pen_detected: bool, pen_boxes: list)
+    """
+    # ペンっぽい物体のクラスID (COCO)
+    PEN_LIKE_CLASSES = {79, 43, 76}  # toothbrush, knife, scissors
 
-        self.hands = self.mp_hands.Hands(
-            static_image_mode=False, max_num_hands=2,
-            min_detection_confidence=0.5, min_tracking_confidence=0.5,
-        )
+    pen_boxes = []
+    if yolo_results and len(yolo_results) > 0:
+        for r in yolo_results:
+            for box in r.boxes:
+                cls_id = int(box.cls[0])
+                conf = float(box.conf[0])
+                if cls_id in PEN_LIKE_CLASSES and conf > 0.25:
+                    x1, y1, x2, y2 = box.xyxy[0].tolist()
+                    pen_boxes.append((x1, y1, x2, y2, conf, cls_id))
 
-        self.running = True
-        self.phase = self.PHASE_WAITING  # まず手を待つフェーズ
-        self.is_studying = True
-        self.is_scolding = False
-        self.prev_landmarks = None
-        self.last_movement_time = time.time()
-        self.last_hand_seen_time = time.time()
-        self.session_start_time = time.time()
+    pen_detected = len(pen_boxes) > 0
 
-        self.start_btn.config(text="監視停止", bg="#c23152")
-        self.status_label.config(
-            text="手をカメラに映してください... 準備中",
-            fg="#53a8b6",
-        )
+    if not pen_detected or not hand_landmarks_list:
+        return False, pen_detected, pen_boxes
 
-        self._update_camera()
+    # 手のランドマークの近くにペンがあるか判定
+    for hand_lm in hand_landmarks_list:
+        # 手の中心（人差し指の付け根あたり）
+        lm = hand_lm.landmark
+        hand_cx = lm[9].x * frame_w
+        hand_cy = lm[9].y * frame_h
+        # 指先も考慮
+        tips = [lm[4], lm[8], lm[12]]  # 親指, 人差し指, 中指
 
-    def _stop_monitoring(self):
-        self.running = False
-        self.phase = self.PHASE_IDLE
-        if self.is_scolding:
-            self.sound.stop()
-            self.is_scolding = False
+        for (x1, y1, x2, y2, conf, cls_id) in pen_boxes:
+            # ペンのバウンディングボックスを少し拡大して判定
+            margin = max(x2 - x1, y2 - y1) * 0.5
+            ex1, ey1 = x1 - margin, y1 - margin
+            ex2, ey2 = x2 + margin, y2 + margin
 
-        if self.cap:
-            self.cap.release()
-            self.cap = None
-        if self.hands:
-            self.hands.close()
-            self.hands = None
+            # 手の中心がペンの拡大領域内にあるか
+            if ex1 <= hand_cx <= ex2 and ey1 <= hand_cy <= ey2:
+                return True, True, pen_boxes
 
-        self.start_btn.config(text="監視開始", bg="#e94560")
-        self.status_label.config(text="停止中", fg="#888")
-        self.status_frame.config(bg="#16213e")
-        self.progress["value"] = 0
+            # 指先のどれかがペンの拡大領域内にあるか
+            for tip in tips:
+                tx, ty = tip.x * frame_w, tip.y * frame_h
+                if ex1 <= tx <= ex2 and ey1 <= ty <= ey2:
+                    return True, True, pen_boxes
 
-        self.canvas.delete("all")
-        self.canvas.create_text(
-            320, 200, text="監視停止中\n「監視開始」を押してください",
-            fill="#555", font=("Helvetica", 16), justify="center",
-        )
+    return False, True, pen_boxes
 
-    def _reset_stats(self):
-        self.scold_count = 0
-        self.total_scold_seconds = 0
-        self.total_study_seconds = 0
-        self.session_start_time = time.time()
-        self._update_stats_display()
 
-    def _update_camera(self):
-        if not self.running:
-            return
+def detect_available_cameras():
+    """利用可能なカメラを検出"""
+    cameras = []
+    for i in range(5):
+        cap = cv2.VideoCapture(i)
+        if cap.isOpened():
+            # カメラ名を取得（OpenCVでは取れないのでインデックスで表示）
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            cameras.append((i, f"Camera {i} ({w}x{h})"))
+            cap.release()
+    return cameras
 
-        ret, frame = self.cap.read()
-        if not ret:
-            self.root.after(33, self._update_camera)
-            return
 
-        frame = cv2.flip(frame, 1)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = self.hands.process(rgb)
+def main():
+    # === 引数パース ===
+    parser = argparse.ArgumentParser(description="河野玄斗システム【鬼畜モード】")
+    parser.add_argument("--ip", type=str, default=None,
+                        help="IPカメラのURL (例: http://192.168.1.10:8080/video)")
+    parser.add_argument("--camera", type=int, default=0,
+                        help="カメラ番号 (デフォルト: 0)")
+    args = parser.parse_args()
 
-        now = time.time()
-        idle_duration = now - self.last_movement_time
-        hand_detected_now = results.multi_hand_landmarks is not None
-        threshold = self.sensitivity.get()
-        idle_limit = self.idle_seconds.get()
-        grace = self.hand_gone_grace.get()
-        h, w, _ = frame.shape
+    # === 設定 ===
+    idle_seconds = 0.5          # ペン離してから発動までの猶予
+    grip_threshold = 0.5        # グリップ信頼度の閾値（緩めに設定）
+    hand_gone_grace = 3.0       # 手が消えてから発動までの猶予
+    volume = 1.0
+    force_max_vol = False
 
-        # ==========================================
-        # フェーズ1: WAITING - 手が来るのを待つ（叱らない）
-        # ==========================================
-        if self.phase == self.PHASE_WAITING:
-            if hand_detected_now:
-                # 手が検出された → 監視フェーズへ移行
-                self.phase = self.PHASE_MONITORING
-                self.last_movement_time = now
-                self.last_hand_seen_time = now
-                self.prev_landmarks = None
-                self.is_studying = True
+    # カメラソース管理
+    camera_sources = []
+    available = detect_available_cameras()
+    for idx, name in available:
+        camera_sources.append({"type": "local", "index": idx, "name": name})
+    if args.ip:
+        camera_sources.append({"type": "ip", "url": args.ip, "name": f"IP Camera ({args.ip})"})
+    current_camera_idx = 0
+    # --cameraで指定されたインデックスがあればそれを使う
+    for i, src in enumerate(camera_sources):
+        if src.get("index") == args.camera:
+            current_camera_idx = i
+            break
 
-                # 最初のランドマークを記録
-                current_landmarks = []
-                for hand_lm in results.multi_hand_landmarks:
-                    self.mp_drawing.draw_landmarks(frame, hand_lm, self.mp_hands.HAND_CONNECTIONS)
-                    for lm in hand_lm.landmark:
-                        current_landmarks.append([lm.x, lm.y, lm.z])
-                self.prev_landmarks = np.array(current_landmarks)
-            else:
-                # まだ手が見えない → 待機表示
-                cv2.putText(
-                    frame, "Show your hands to start...",
-                    (w // 2 - 220, h // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (83, 168, 182), 2,
-                )
-                self.status_label.config(
-                    text="手をカメラに映してください... 準備中", fg="#53a8b6",
-                )
-                self.progress["value"] = 0
+    # === 状態 ===
+    PHASE_IDLE = "idle"
+    PHASE_WAITING = "waiting"
+    PHASE_MONITORING = "monitoring"
 
-            self._render_frame(frame)
-            self.root.after(33, self._update_camera)
-            return
+    phase = PHASE_IDLE
+    pen_held = False            # ペンを握っているか
+    is_scolding = False
+    scold_count = 0
+    scold_start_time = 0
+    total_scold_seconds = 0.0
+    total_study_seconds = 0.0
+    session_start_time = 0
+    last_pen_held_time = 0      # 最後にペンを検出した時刻
+    last_hand_seen_time = 0
+    last_frame_time = time.time()
 
-        # ==========================================
-        # フェーズ2: MONITORING - 監視中
-        # ==========================================
-        if hand_detected_now:
-            self.last_hand_seen_time = now
+    # === 初期化 ===
+    print("=" * 50)
+    print("  河野玄斗システム【鬼畜モード】")
+    print("  macOS対応版")
+    print("=" * 50)
+    print()
+    print("操作キー:")
+    print("  s: 監視 開始/停止")
+    print("  c: カメラ切り替え")
+    print("  q: 終了")
+    print("  r: 統計リセット")
+    print("  1/2: 発動猶予 -/+")
+    print("  3/4: グリップ感度 厳しく/緩く")
+    print("  5/6: 手消え猶予 -/+")
+    print()
+    print("判定: YOLOv8でペン物体検出 → 手の近くにペン → OK / それ以外 → 河野玄斗発動")
+    print()
+    print(f"[カメラ] {len(camera_sources)}台検出:")
+    for i, src in enumerate(camera_sources):
+        marker = " ←" if i == current_camera_idx else ""
+        print(f"  [{i}] {src['name']}{marker}")
+    print()
 
-            current_landmarks = []
-            for hand_lm in results.multi_hand_landmarks:
-                self.mp_drawing.draw_landmarks(frame, hand_lm, self.mp_hands.HAND_CONNECTIONS)
-                for lm in hand_lm.landmark:
-                    current_landmarks.append([lm.x, lm.y, lm.z])
-            current_landmarks = np.array(current_landmarks)
+    pygame.mixer.init()
+    sound = pygame.mixer.Sound(AUDIO_PATH)
+    sound.set_volume(volume)
 
-            if self.prev_landmarks is not None and len(current_landmarks) == len(self.prev_landmarks):
-                movement = np.mean(np.abs(current_landmarks - self.prev_landmarks))
+    # YOLO物体検出モデル（ペン検出用）
+    print("[AI] YOLOv8モデル読み込み中...")
+    yolo_model = YOLO("yolov8n.pt")
+    print("[AI] YOLOv8 準備完了！")
 
-                if movement > threshold:
-                    # 手が動いている = 勉強中
-                    self.last_movement_time = now
-                    self.is_studying = True
-                    if self.is_scolding:
-                        self.sound.stop()
-                        self.is_scolding = False
+    mp_hands = mp_mediapipe.solutions.hands
+    mp_drawing = mp_mediapipe.solutions.drawing_utils
+
+    cap = None
+    hands = None
+
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+
+    # 初期画面
+    blank = np.zeros((500, 800, 3), dtype=np.uint8)
+    blank[:] = (30, 26, 26)
+    draw_text_jp(blank, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (150, 200), 1.0, (89, 69, 233), 2)
+    draw_text_jp(blank, "Press 'S' to start monitoring", (220, 280), 0.7, (150, 150, 150), 1)
+    draw_text_jp(blank, "Press 'Q' to quit", (280, 330), 0.7, (150, 150, 150), 1)
+    cv2.imshow(WINDOW_NAME, blank)
+
+    try:
+        while True:
+            now = time.time()
+            dt = now - last_frame_time
+            last_frame_time = now
+
+            key = cv2.waitKey(33) & 0xFF
+
+            # === キー操作 ===
+            if key == ord("q"):
+                break
+            elif key == ord("c"):
+                if len(camera_sources) > 1:
+                    # カメラ切り替え
+                    old_idx = current_camera_idx
+                    current_camera_idx = (current_camera_idx + 1) % len(camera_sources)
+                    src = camera_sources[current_camera_idx]
+                    print(f"[カメラ] {camera_sources[old_idx]['name']} → {src['name']}")
+                    if phase != PHASE_IDLE and cap:
+                        # 稼働中なら再接続
+                        if is_scolding:
+                            sound.stop()
+                            is_scolding = False
+                        cap.release()
+                        if src["type"] == "ip":
+                            cap = cv2.VideoCapture(src["url"])
+                        else:
+                            cap = cv2.VideoCapture(src["index"])
+                        if not cap.isOpened():
+                            print(f"[エラー] {src['name']} が開けません。元に戻します")
+                            current_camera_idx = old_idx
+                            old_src = camera_sources[old_idx]
+                            if old_src["type"] == "ip":
+                                cap = cv2.VideoCapture(old_src["url"])
+                            else:
+                                cap = cv2.VideoCapture(old_src["index"])
+                        else:
+                            pen_held = False
+                            last_pen_held_time = now
+                            last_hand_seen_time = now
+                            phase = PHASE_WAITING
+                            print(f"[カメラ] 切り替え完了。ペンを持ってください")
                 else:
-                    if idle_duration > idle_limit:
-                        self.is_studying = False
+                    print("[カメラ] カメラが1台しかありません")
 
-            self.prev_landmarks = current_landmarks
+            elif key == ord("s"):
+                if phase == PHASE_IDLE:
+                    # 監視開始 - 選択中のカメラソースを使う
+                    src = camera_sources[current_camera_idx] if camera_sources else None
+                    if src is None:
+                        print("[エラー] 利用可能なカメラがありません")
+                        continue
+                    if src["type"] == "ip":
+                        cap = cv2.VideoCapture(src["url"])
+                    else:
+                        cap = cv2.VideoCapture(src["index"])
+                    if not cap.isOpened():
+                        print(f"[エラー] {src['name']} が開けません")
+                        continue
+                    hands = mp_hands.Hands(
+                        static_image_mode=False, max_num_hands=2,
+                        min_detection_confidence=0.5, min_tracking_confidence=0.5,
+                    )
+                    phase = PHASE_WAITING
+                    pen_held = False
+                    is_scolding = False
+                    last_pen_held_time = now
+                    last_hand_seen_time = now
+                    session_start_time = now
+                    print(f"[起動] 監視開始！カメラ: {src['name']} ペンを持ってください")
+                else:
+                    # 監視停止
+                    if is_scolding:
+                        sound.stop()
+                        is_scolding = False
+                    if cap:
+                        cap.release()
+                        cap = None
+                    if hands:
+                        hands.close()
+                        hands = None
+                    phase = PHASE_IDLE
+                    print("[停止] 監視停止")
 
-        else:
-            # 手がフレーム外
-            time_since_hand_gone = now - self.last_hand_seen_time
-            if time_since_hand_gone > grace:
-                # 猶予を過ぎた → サボり判定
-                self.is_studying = False
-            # else: まだ猶予内 → 今のステータスを維持
-            self.prev_landmarks = None
+                    blank = np.zeros((500, 800, 3), dtype=np.uint8)
+                    blank[:] = (30, 26, 26)
+                    draw_text_jp(blank, "MONITORING STOPPED", (230, 230), 1.0, (100, 100, 100), 2)
+                    draw_text_jp(blank, "Press 'S' to restart", (260, 290), 0.7, (150, 150, 150), 1)
+                    cv2.imshow(WINDOW_NAME, blank)
+                    continue
 
-        # === 鬼畜モード：叱り制御 ===
-        if not self.is_studying and idle_duration > idle_limit:
-            if not self.is_scolding:
-                self.is_scolding = True
-                self.scold_start_time = now
-                self.scold_count += 1
-                self.sound.set_volume(self.volume.get())
-                if self.force_max_vol.get():
-                    set_max_system_volume()
-                self.sound.play(loops=-1)
+            elif key == ord("r"):
+                scold_count = 0
+                total_scold_seconds = 0.0
+                total_study_seconds = 0.0
+                session_start_time = now
+                print("[リセット] 統計をリセットしました")
 
-        # === 統計更新 ===
-        if self.is_studying:
-            self.total_study_seconds += 1 / 30
-        if self.is_scolding:
-            self.total_scold_seconds += 1 / 30
+            elif key == ord("1"):
+                idle_seconds = max(0.1, idle_seconds - 0.1)
+                print(f"[設定] 発動猶予: {idle_seconds:.1f}秒")
+            elif key == ord("2"):
+                idle_seconds = min(10.0, idle_seconds + 0.1)
+                print(f"[設定] 発動猶予: {idle_seconds:.1f}秒")
+            elif key == ord("3"):
+                grip_threshold = min(0.9, grip_threshold + 0.1)
+                print(f"[設定] グリップ閾値: {grip_threshold:.1f} (厳しく)")
+            elif key == ord("4"):
+                grip_threshold = max(0.1, grip_threshold - 0.1)
+                print(f"[設定] グリップ閾値: {grip_threshold:.1f} (緩く)")
+            elif key == ord("5"):
+                hand_gone_grace = max(0.5, hand_gone_grace - 0.5)
+                print(f"[設定] 手消え猶予: {hand_gone_grace:.1f}秒")
+            elif key == ord("6"):
+                hand_gone_grace = min(30.0, hand_gone_grace + 0.5)
+                print(f"[設定] 手消え猶予: {hand_gone_grace:.1f}秒")
 
-        # === UI更新 ===
-        if self.is_scolding:
-            scold_dur = now - self.scold_start_time
-            flash = int(abs(math.sin(now * 5)) * 100)
-            overlay = frame.copy()
-            cv2.rectangle(overlay, (0, 0), (w, h), (255, 0, 0), -1)
-            cv2.addWeighted(overlay, flash / 255.0, frame, 1 - flash / 255.0, 0, frame)
-            cv2.putText(
-                frame, "BENKYOU SHITE KUDASAI !!!",
-                (w // 2 - 250, h // 2 - 20),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3,
+            # === IDLEなら待機 ===
+            if phase == PHASE_IDLE:
+                continue
+
+            # === カメラ読み取り ===
+            ret, frame = cap.read()
+            if not ret:
+                continue
+
+            frame = cv2.flip(frame, 1)
+            h, w, _ = frame.shape
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = hands.process(rgb)
+
+            hand_detected_now = results.multi_hand_landmarks is not None
+            pen_not_held_duration = now - last_pen_held_time
+
+            # === YOLO物体検出（ペン検出） ===
+            yolo_results = yolo_model(frame, verbose=False, conf=0.25)
+            hand_lm_list = results.multi_hand_landmarks if hand_detected_now else []
+            pen_near_hand, pen_detected, pen_boxes = detect_pen_yolo(
+                yolo_results, hand_lm_list, w, h
             )
-            cv2.putText(
-                frame, f"{scold_dur:.0f}s... Pick up your pen!",
-                (w // 2 - 180, h // 2 + 25),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
-            )
-            self.status_label.config(
-                text=f"何やってるんですか？勉強してください！！！ ({scold_dur:.0f}秒)",
-                fg="#e94560",
-            )
-            self.progress["value"] = 100
-            self.status_frame.config(bg="#3a0a0a")
 
-        elif self.is_studying:
-            self.status_label.config(text="勉強中... GOOD", fg="#0cca4a")
-            self.progress["value"] = 0
-            self.status_frame.config(bg="#16213e")
+            # === 手のグリップ検出（フォールバック） ===
+            grip_ok = False
+            best_grip_conf = 0.0
+            if hand_detected_now:
+                for hand_lm in results.multi_hand_landmarks:
+                    mp_drawing.draw_landmarks(frame, hand_lm, mp_hands.HAND_CONNECTIONS)
+                    gc = detect_pen_grip(hand_lm)
+                    best_grip_conf = max(best_grip_conf, gc)
+                    if gc >= grip_threshold:
+                        grip_ok = True
 
-        elif not hand_detected_now:
-            time_since_gone = now - self.last_hand_seen_time
-            remaining_grace = max(0, grace - time_since_gone)
-            cv2.putText(
-                frame, "!? WHERE ARE YOUR HANDS !?",
-                (w // 2 - 220, h // 2),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 0, 0), 2,
-            )
-            progress_val = min(time_since_gone / grace * 100, 100)
-            self.progress["value"] = progress_val
-            self.status_label.config(
-                text=f"手が見えません... 猶予 {remaining_grace:.1f}秒",
-                fg="#ff6b6b",
-            )
-            self.status_frame.config(bg="#16213e")
+            # === ハイブリッド判定: YOLO OR グリップ ===
+            # どちらかがOKならペン持ってると判定
+            pen_ok = pen_near_hand or grip_ok
+            detect_method = ""
+            if pen_near_hand:
+                detect_method = "YOLO"
+            elif grip_ok:
+                detect_method = f"GRIP({best_grip_conf:.0%})"
 
-        else:
-            remaining = max(0, idle_limit - idle_duration)
-            progress_val = min(idle_duration / idle_limit * 100, 100)
-            self.progress["value"] = progress_val
-            self.status_label.config(
-                text=f"サボり検知... 発動まで {remaining:.1f}秒",
-                fg="#ff9f43",
-            )
-            self.status_frame.config(bg="#16213e")
+            # ペンのバウンディングボックスを描画
+            for (x1, y1, x2, y2, conf, cls_id) in pen_boxes:
+                color = (0, 255, 0) if pen_near_hand else (0, 255, 255)
+                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
+                label = f"PEN {conf:.0%}"
+                draw_text_jp(frame, label, (int(x1), int(y1) - 8), 0.5, color, 2)
 
-        self._update_stats_display()
-        self._render_frame(frame)
-        self.root.after(33, self._update_camera)
+            # ==========================================
+            # WAITING: ペンを手に持つのを待つ（叱らない）
+            # ==========================================
+            if phase == PHASE_WAITING:
+                if pen_ok:
+                    phase = PHASE_MONITORING
+                    pen_held = True
+                    last_pen_held_time = now
+                    last_hand_seen_time = now
+                    print(f"[検知] ペン検出（{detect_method}）！監視開始！")
+                elif hand_detected_now:
+                    draw_text_jp(frame, f"Hold your pen! (grip: {best_grip_conf:.0%})",
+                                 (w // 2 - 220, h // 2), 0.9, (182, 168, 83), 2)
+                else:
+                    draw_text_jp(frame, "Show your hand with a pen...",
+                                 (w // 2 - 240, h // 2), 0.9, (182, 168, 83), 2)
 
-    def _render_frame(self, frame):
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_resized = cv2.resize(frame_rgb, (640, 400))
-        img = Image.fromarray(frame_resized)
-        imgtk = ImageTk.PhotoImage(image=img)
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor="nw", image=imgtk)
-        self.canvas._imgtk = imgtk
+                # ヘッダー
+                cv2.rectangle(frame, (0, 0), (w, 50), (0, 0, 0), -1)
+                draw_text_jp(frame, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (10, 22), 0.55, (255, 255, 255))
+                draw_text_jp(frame, "Waiting for pen in hand...", (10, 44), 0.5, (182, 168, 83), 1)
 
-    def _update_stats_display(self):
-        self.stat_labels["scold_count"].config(text=f"{self.scold_count} 回")
-        self.stat_labels["scold_time"].config(text=f"{self.total_scold_seconds:.0f} 秒")
-        self.stat_labels["study_time"].config(text=f"{self.total_study_seconds:.0f} 秒")
-        if self.session_start_time > 0:
-            elapsed = time.time() - self.session_start_time
-            mins, secs = divmod(int(elapsed), 60)
-            hours, mins = divmod(mins, 60)
-            if hours > 0:
-                self.stat_labels["session_time"].config(text=f"{hours}:{mins:02d}:{secs:02d}")
+                cv2.imshow(WINDOW_NAME, frame)
+                continue
+
+            # ==========================================
+            # MONITORING: ペン監視中
+            # ==========================================
+            if hand_detected_now:
+                last_hand_seen_time = now
+
+            if pen_ok:
+                # ペン持ってる（YOLO or グリップ判定）= 勉強中OK
+                pen_held = True
+                last_pen_held_time = now
+                if is_scolding:
+                    sound.stop()
+                    is_scolding = False
+                    dur = now - scold_start_time
+                    print(f"[復帰] ペン持った！（{detect_method}）勉強再開！（{dur:.1f}秒間叱られました）")
             else:
-                self.stat_labels["session_time"].config(text=f"{mins}:{secs:02d}")
+                # ペンなし
+                pen_held = False
 
-    def _on_close(self):
-        self._stop_monitoring()
+            # === 鬼畜モード: ペン持ってなければ発動 ===
+            if not pen_held and pen_not_held_duration > idle_seconds:
+                if not is_scolding:
+                    is_scolding = True
+                    scold_start_time = now
+                    scold_count += 1
+                    if force_max_vol:
+                        set_max_system_volume()
+                    sound.set_volume(volume)
+                    sound.play(loops=-1)
+                    print(f"[発動 #{scold_count}] 何やってるんですか？勉強してください！！！")
+
+            # === 統計 ===
+            if pen_held:
+                total_study_seconds += dt
+            if is_scolding:
+                total_scold_seconds += dt
+
+            # === 描画 ===
+            if is_scolding:
+                scold_dur = now - scold_start_time
+                flash = int(abs(math.sin(now * 5)) * 100)
+                overlay = frame.copy()
+                cv2.rectangle(overlay, (0, 0), (w, h), (0, 0, 255), -1)
+                cv2.addWeighted(overlay, flash / 255.0, frame, 1 - flash / 255.0, 0, frame)
+                draw_text_jp(frame, "BENKYOU SHITE KUDASAI !!!",
+                             (w // 2 - 250, h // 2 - 20), 1.0, (255, 255, 255), 3)
+                draw_text_jp(frame, f"{scold_dur:.0f}s... GRAB YOUR PEN NOW!",
+                             (w // 2 - 200, h // 2 + 25), 0.7, (255, 255, 255), 2)
+                status_text = f"SCOLDING ({scold_dur:.0f}s) - GRAB YOUR PEN!"
+                status_color = (0, 0, 255)
+            elif pen_held:
+                status_text = f"PEN OK [{detect_method}] - Studying... GOOD"
+                status_color = (0, 200, 0)
+            elif not hand_detected_now:
+                time_gone = now - last_hand_seen_time
+                remaining = max(0, hand_gone_grace - time_gone)
+                draw_text_jp(frame, "!? WHERE ARE YOUR HANDS !?",
+                             (w // 2 - 220, h // 2), 0.9, (0, 0, 255), 2)
+                progress = min(time_gone / hand_gone_grace, 1.0)
+                bar_w = int(w * progress)
+                cv2.rectangle(frame, (0, h - 10), (bar_w, h), (0, 0, 255), -1)
+                status_text = f"Hands gone... grace {remaining:.1f}s"
+                status_color = (107, 107, 255)
+            else:
+                # ペンが手にない
+                remaining = max(0, idle_seconds - pen_not_held_duration)
+                progress = min(pen_not_held_duration / idle_seconds, 1.0)
+                bar_w = int(w * progress)
+                cv2.rectangle(frame, (0, h - 10), (bar_w, h), (0, 140, 255), -1)
+                if hand_detected_now:
+                    draw_text_jp(frame, f"NO PEN! (grip: {best_grip_conf:.0%})",
+                                 (w // 2 - 170, h // 2), 0.9, (0, 140, 255), 2)
+                else:
+                    draw_text_jp(frame, "WHERE IS YOUR PEN!?",
+                                 (w // 2 - 170, h // 2), 0.9, (0, 140, 255), 2)
+                status_text = f"No pen... {remaining:.1f}s until SCOLD"
+                status_color = (67, 159, 255)
+
+            # ヘッダー
+            cv2.rectangle(frame, (0, 0), (w, 70), (0, 0, 0), -1)
+            header_color = (0, 0, 255) if is_scolding else (255, 255, 255)
+            draw_text_jp(frame, "KOUNO GENTO SYSTEM [KICHIKU MODE]", (10, 20), 0.55, header_color)
+            draw_text_jp(frame, status_text, (10, 45), 0.5, status_color, 2)
+
+            # 統計
+            elapsed = now - session_start_time if session_start_time > 0 else 0
+            mins, secs = divmod(int(elapsed), 60)
+            stats = (
+                f"Scolded: {scold_count}x | "
+                f"Scold time: {total_scold_seconds:.0f}s | "
+                f"Study time: {total_study_seconds:.0f}s | "
+                f"Session: {mins}:{secs:02d}"
+            )
+            draw_text_jp(frame, stats, (10, 65), 0.4, (150, 150, 150))
+
+            # 設定表示（右下）
+            settings = (
+                f"Delay:{idle_seconds:.1f}s(1/2) "
+                f"Grip:{grip_threshold:.1f}(3/4) "
+                f"Grace:{hand_gone_grace:.1f}s(5/6) "
+                f"YOLO+GRIP"
+            )
+            draw_text_jp(frame, settings, (w - 480, h - 15), 0.35, (100, 100, 100))
+
+            cv2.imshow(WINDOW_NAME, frame)
+
+    finally:
+        sound.stop()
+        if cap:
+            cap.release()
+        cv2.destroyAllWindows()
         pygame.mixer.quit()
-        self.root.destroy()
-
-    def run(self):
-        self.root.mainloop()
+        if hands:
+            hands.close()
+        print()
+        print(f"[終了] 合計 {scold_count} 回叱られました。勉強頑張ってください！")
 
 
 if __name__ == "__main__":
-    app = KounoGentoSystem()
-    app.run()
+    main()
